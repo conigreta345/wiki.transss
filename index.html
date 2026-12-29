@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wiki 转 EPUB</title>
+<style>
+:root{color-scheme:light dark}
+body{font-family:sans-serif;max-width:32em;margin:auto;padding:16px;line-height:1.6}
+input[type=url],button{box-sizing:border-box;width:100%;font-size:16px;padding:12px;margin:6px 0}
+#log{white-space:pre-wrap;word-break:break-all}
+</style>
+</head>
+<body>
+<h2>BWIKI 转 EPUB</h2>
+<input id="url" type="url" placeholder="粘贴第 1 节的链接">
+<label><input id="pic" type="checkbox" checked> 带图片</label>
+<button id="go">生成 EPUB</button>
+<div id="save"></div>
+<div id="log"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script>
+const $=id=>document.getElementById(id), log=t=>$('log').textContent+=t+'\n';
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const esc=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+let n=0;
+function jsonp(api,params){
+  return new Promise((ok,fail)=>{
+    const cb='cb'+(++n), s=document.createElement('script');
+    const done=()=>{clearTimeout(t);delete window[cb];s.remove()};
+    const t=setTimeout(()=>{done();fail(Error('超时，可能被网站拦截'))},20000);
+    window[cb]=d=>{done();d.error?fail(Error(d.error.info)):ok(d)};
+    s.onerror=()=>{done();fail(Error('请求失败，可能被网站拦截'))};
+    s.src=api+'?'+new URLSearchParams({...params,format:'json',callback:cb});
+    document.body.appendChild(s);
+  });
+}
+async function page(api,title){
+  const d=await jsonp(api,{action:'parse',page:title,prop:'text',redirects:1});
+  await sleep(1000);
+  return new DOMParser().parseFromString(d.parse.text['*'],'text/html').body;
+}
+const titleOf=(href,u,wiki)=>{
+  try{const x=new URL(href,u);
+    const p=decodeURIComponent(x.pathname);
+    return p.startsWith('/'+wiki+'/')?p.slice(wiki.length+2):null;
+  }catch(e){return null}
+};
+// 把页面整理成一段一个 <p>，去掉原有颜色和样式
+function paragraphs(body){
+  const ser=new XMLSerializer(), out=[];
+  const block=/^(p|div|li|ul|ol|table|tbody|tr|td|th|h[1-6]|blockquote|dl|dt|dd|center|section|pre|br|hr)$/i;
+  let text='';
+  const flush=()=>{const t=text.replace(/[ \t\r\n\u3000\u00a0]+/g,' ').trim();if(t)out.push('<p>'+esc(t)+'</p>');text=''};
+  const walk=x=>{
+    if(x.nodeType===3){text+=x.nodeValue;return}
+    if(x.nodeType!==1)return;
+    if(x.localName==='img'){flush();out.push('<p class="img">'+ser.serializeToString(x)+'</p>');return}
+    const b=block.test(x.localName);
+    if(b)flush();
+    x.childNodes.forEach(walk);
+    if(b)flush();
+  };
+  walk(body);flush();
+  return out.join('\n');
+}
+async function run(){
+  const u=new URL($('url').value.trim()), wiki=u.pathname.split('/')[1];
+  const first=decodeURIComponent(u.pathname.slice(wiki.length+2));
+  const api=u.origin+'/'+wiki+'/api.php';
+  const m=first.match(/^(.*)\/(\d+)$/), base=m&&m[1];
+  const isSib=t=>base&&t&&t.startsWith(base+'/')&&/^\d+$/.test(t.slice(base.length+1));
+  log('读取第一页…');
+  const firstBody=await page(api,first);
+  let titles=[first];
+  if(base){
+    const set=new Set([first]);
+    firstBody.querySelectorAll('a[href]').forEach(a=>{const t=titleOf(a.getAttribute('href'),u,wiki);if(isSib(t))set.add(t)});
+    titles=[...set].sort((a,b)=>a.split('/').pop()-b.split('/').pop());
+  }
+  const zip=new JSZip(), imgs=new Map(), chapters=[];
+  zip.file('mimetype','application/epub+zip',{compression:'STORE'});
+  let failed=0;
+  for(let i=0;i<titles.length;i++){
+    log(`[${i+1}/${titles.length}] ${titles[i]}`);
+    const body=i===0&&titles[0]===first?firstBody:await page(api,titles[i]);
+    body.querySelectorAll('script,style,noscript,iframe,audio,video,.mw-editsection,#toc,.navbox,.mw-selflink,.selflink').forEach(e=>e.remove());
+    body.querySelectorAll('a').forEach(a=>{
+      if(isSib(titleOf(a.getAttribute('href')||'',u,wiki)))a.remove();
+      else a.replaceWith(...a.childNodes);
+    });
+    for(const img of body.querySelectorAll('img')){
+      const src=new URL(img.getAttribute('data-src')||img.getAttribute('src')||'',u).href;
+      const alt=img.getAttribute('alt')||'';
+      if(!$('pic').checked){img.remove();continue}
+      if(!imgs.has(src)){
+        try{
+          const r=await fetch(src,{referrerPolicy:'no-referrer'});
+          if(!r.ok)throw 0;
+          const b=await r.blob();
+          const ext={'image/png':'png','image/jpeg':'jpg','image/gif':'gif','image/webp':'webp'}[b.type];
+          if(!ext)throw 0;
+          const name=`img${imgs.size}.${ext}`;
+          zip.file('OEBPS/'+name,b);
+          imgs.set(src,{name,type:b.type});
+        }catch(e){failed++;img.remove();continue}
+      }
+      const small=/头像|广陵王-/.test(alt+decodeURI(src));
+      [...img.attributes].forEach(a=>img.removeAttribute(a.name));
+      img.setAttribute('src',imgs.get(src).name);img.setAttribute('alt',alt);
+      if(small)img.setAttribute('class','avatar');
+    }
+    body.querySelectorAll('*').forEach(e=>[...e.attributes].forEach(a=>{
+      if(!['src','alt','class','colspan','rowspan'].includes(a.name))e.removeAttribute(a.name)}));
+    const html=paragraphs(body);
+    const t=esc(titles[i]);
+    zip.file(`OEBPS/ch${i}.xhtml`,`<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>${t}</title><link rel="stylesheet" href="s.css"/></head><body><h1>${t}</h1>${html}</body></html>`);
+    chapters.push(t);
+  }
+  const name=(base||first).split('/').pop(), id='urn:uuid:'+(crypto.randomUUID?crypto.randomUUID():Date.now());
+  zip.file('META-INF/container.xml','<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/c.opf" media-type="application/oebps-package+xml"/></rootfiles></container>');
+  zip.file('OEBPS/s.css','p{text-indent:2em;margin:0 0 1em;line-height:1.8;text-align:justify}p.img{text-indent:0}h1{font-size:1.3em;text-align:center}img{max-width:100%}img.avatar{width:3em}');
+  zip.file('OEBPS/nav.xhtml',`<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>目录</title></head><body><nav epub:type="toc"><ol>${chapters.map((t,i)=>`<li><a href="ch${i}.xhtml">${t}</a></li>`).join('')}</ol></nav></body></html>`);
+  zip.file('OEBPS/c.opf',`<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">${id}</dc:identifier><dc:title>${esc(name)}</dc:title><dc:language>zh-CN</dc:language><dc:source>${esc(u.href)}</dc:source><meta property="dcterms:modified">${new Date().toISOString().slice(0,19)}Z</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="css" href="s.css" media-type="text/css"/>${chapters.map((t,i)=>`<item id="ch${i}" href="ch${i}.xhtml" media-type="application/xhtml+xml"/>`).join('')}${[...imgs.values()].map((x,i)=>`<item id="i${i}" href="${x.name}" media-type="${x.type}"/>`).join('')}</manifest><spine>${chapters.map((t,i)=>`<itemref idref="ch${i}"/>`).join('')}</spine></package>`);
+  const blob=await zip.generateAsync({type:'blob',mimeType:'application/epub+zip'});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);a.download=name+'.epub';a.textContent='📥 下载 '+name+'.epub';
+  $('save').replaceChildren(a);
+  log('完成'+(failed?`（${failed} 张图片没抓到）`:''));
+}
+$('go').onclick=async()=>{
+  $('go').disabled=true;$('log').textContent='';$('save').textContent='';
+  try{await run()}catch(e){log('出错：'+e.message)}
+  $('go').disabled=false;
+};
+</script>
+</body>
+</html>
